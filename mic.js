@@ -49,10 +49,10 @@ async function start(){
     await ctx.resume();if(id!==gen)return;
     const input=await navigator.mediaDevices.getUserMedia({video:false,audio:{channelCount:{ideal:1},sampleRate:{ideal:48000},latency:{ideal:0.01},echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     if(id!==gen){input.getTracks().forEach(t=>t.stop());return;}stream=input;
-    await ctx.audioWorklet.addModule('./worklet.js?v=080');if(id!==gen)return;
+    await ctx.audioWorklet.addModule('./worklet.js?v=081');if(id!==gen)return;
     cryptoKey=await crypto.subtle.importKey('raw',fromHex(key),{name:'AES-GCM'},false,['encrypt']);if(id!==gen)return;
     const socket=new WebSocket('ws://'+host+'/audio');ws=socket;await connected(socket);if(id!==gen)return;
-    const sent=new Map();let rtt=0,localDrops=0,previousSeq=-1;
+    const sent=new Map();let rtt=0,localDrops=0,previousSeq=-1,creditDrops=0,queueDrops=0,socketDrops=0,maxAge=0,cryptoMax=0,sentCount=0;
     socket.onmessage=e=>{
       if(typeof e.data!=='string')return;
       if(e.data==='ack'||e.data.startsWith('ack:'))lastAck=performance.now();
@@ -61,7 +61,7 @@ async function start(){
         const t=sent.get(seq);
         if(t!==undefined){const v=performance.now()-t;rtt=rtt?0.8*rtt+0.2*v:v;}
         for(const n of sent.keys()){if(n<=seq)sent.delete(n);}
-        stats.textContent='RTT '+Math.round(rtt)+' ms · búfer PC '+(jitter+output)+' ms · pérdidas '+(missing+late+localDrops)+' bloques';
+        stats.textContent='RTT '+Math.round(rtt)+' ms · búfer PC '+(jitter+output)+' ms · enviados '+sentCount+' · descartes móvil '+localDrops+' (crédito '+creditDrops+', cola '+queueDrops+', socket '+socketDrops+') · PC '+(missing+late)+' · edad '+Math.round(maxAge)+' ms · cifrado '+Math.round(cryptoMax)+' ms';
       }
     };
     socket.onclose=()=>{if(id===gen)reset('Se cerró la conexión con la PC.');};
@@ -78,21 +78,24 @@ async function start(){
     captureNode.port.onmessage=e=>{
       const {seq,pcm,captured}=e.data;
       const queued=performance.now();
-      if(previousSeq>=0&&seq>previousSeq+1)localDrops+=seq-previousSeq-1;
+      if(previousSeq>=0&&seq>previousSeq+1){localDrops+=seq-previousSeq-1;creditDrops+=seq-previousSeq-1;}
       previousSeq=seq;
       // Serial encryption preserves sequence order. Credits bound outstanding frames.
       chain=chain.then(async()=>{
         if(id!==gen||socket.readyState!==WebSocket.OPEN)return;
         const age=Math.max(0,(captureCtx.currentTime-captured)*1000);
-        if(age>45||performance.now()-queued>30||socket.bufferedAmount>1960||seq>=0xffffffff){localDrops++;return;}
+        maxAge=Math.max(maxAge,age);
+        if(performance.now()-queued>60){localDrops++;queueDrops++;return;}
+        if(socket.bufferedAmount>3920||seq>=0xffffffff){localDrops++;socketDrops++;return;}
         const bytes=new ArrayBuffer(960),v=new DataView(bytes);
         for(let i=0;i<480;i++)v.setInt16(i*2,pcm[i],true);
-        const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce(captureChallenge,seq)},captureKey,bytes);
+        const begin=performance.now();const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce(captureChallenge,seq)},captureKey,bytes);cryptoMax=Math.max(cryptoMax,performance.now()-begin);
         if(id!==gen||socket.readyState!==WebSocket.OPEN)return;
-        if((captureCtx.currentTime-captured)*1000>55||socket.bufferedAmount>1960){localDrops++;return;}
+        if(performance.now()-queued>70){localDrops++;queueDrops++;return;}
+        if(socket.bufferedAmount>3920){localDrops++;socketDrops++;return;}
         const buf=new Uint8Array(4+encrypted.byteLength);new DataView(buf.buffer).setUint32(0,seq);buf.set(new Uint8Array(encrypted),4);
         sent.set(seq,performance.now());while(sent.size>100)sent.delete(sent.keys().next().value);
-        socket.send(buf);
+        socket.send(buf);sentCount++;
         const now=performance.now();
         if(now-lastUi>=100){let energy=0;for(const v of pcm)energy+=(v/32768)**2;const d=Math.max(-60,20*Math.log10(Math.max(1e-6,Math.sqrt(energy/pcm.length))));level.style.width=((d+60)/60*100).toFixed(1)+'%';db.textContent=d.toFixed(0)+' dB';lastUi=now;}
       }).catch(()=>{if(id===gen)reset('Error de cifrado o conexión.');}).finally(()=>captureNode.port.postMessage('credit'));
