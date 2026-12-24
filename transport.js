@@ -1,10 +1,10 @@
 'use strict';
 const fromHex=s=>Uint8Array.from(s.match(/../g),x=>parseInt(x,16));
 function nonce(challenge,seq){const n=new Uint8Array(12);n.set(challenge);new DataView(n.buffer).setUint32(8,seq);return n;}
-let socket,port,reader,closed=false,lastAck=0,watch,chain=Promise.resolve();
+let socket,port,closed=false,lastAck=0,watch,chain=Promise.resolve();
 let sent=new Map(),rtt=0,sentCount=0,creditDrops=0,queueDrops=0,socketDrops=0,previousSeq=-1,cryptoMax=0,lastMeter=0;
 function finish(message){
-  if(closed)return;closed=true;clearInterval(watch);if(port)port.close();if(reader)reader.cancel().catch(()=>{});
+  if(closed)return;closed=true;clearInterval(watch);if(port)port.close();
   if(socket){socket.onclose=null;socket.onerror=null;socket.close();}
   postMessage({type:'error',message});
 }
@@ -40,13 +40,10 @@ onmessage=async({data})=>{
     socket.onclose=()=>finish('Se cerró la conexión con la PC.');
     socket.onerror=()=>finish('Error de conexión.');
     watch=setInterval(()=>{if(performance.now()-lastAck>5000)finish('La PC dejó de responder.');},1000);
-    let pending=0;
-    const enqueue=(seq,pcm)=>{
+    port.onmessage=({data:{seq,pcm}})=>{
       const queued=performance.now();
       if(previousSeq>=0&&seq>previousSeq+1)creditDrops+=seq-previousSeq-1;
       previousSeq=seq;
-      if(pending>=10){queueDrops++;if(port)port.postMessage('credit');return;}
-      pending++;
       chain=chain.then(async()=>{
         if(closed||socket.readyState!==WebSocket.OPEN)return;
         if(performance.now()-queued>50){queueDrops++;return;}
@@ -64,32 +61,8 @@ onmessage=async({data})=>{
         sent.set(seq,performance.now());while(sent.size>100)sent.delete(sent.keys().next().value);
         socket.send(buf);sentCount++;
         if(performance.now()-lastMeter>=100){let energy=0;for(const x of pcm)energy+=(x/32768)**2;postMessage({type:'meter',db:Math.max(-60,20*Math.log10(Math.max(1e-6,Math.sqrt(energy/pcm.length))))});lastMeter=performance.now();}
-      }).catch(()=>finish('Error de cifrado o conexión.')).finally(()=>{pending--;if(!closed&&port)port.postMessage('credit');});
+      }).catch(()=>finish('Error de cifrado o conexión.')).finally(()=>{if(!closed)port.postMessage('credit');});
     };
-    if(port){port.onmessage=({data:{seq,pcm}})=>enqueue(seq,pcm);port.start();postMessage({type:'ready'});}
-    else if(data.readable){
-      reader=data.readable.getReader();postMessage({type:'ready'});
-      let rate=0,phase=0,previous=0,frame=new Int16Array(480),n=0,seq=0;
-      while(!closed){
-        const {done,value:audio}=await reader.read();
-        if(done){finish('La pista de micrófono terminó.');break;}
-        try{
-          if(!audio||typeof audio.copyTo!=='function')throw Error('La pista de audio no está disponible.');
-          if(rate!==audio.sampleRate){rate=audio.sampleRate;phase=0;previous=0;}
-          const samples=new Float32Array(audio.numberOfFrames);
-          audio.copyTo(samples,{planeIndex:0,format:'f32-planar'});
-          for(let i=0;i<samples.length;i++){
-            const sample=samples[i];phase+=48000;
-            while(phase>=rate){
-              phase-=rate;
-              const x=Math.max(-1,Math.min(1,previous+(sample-previous)*(1-phase/48000)));
-              frame[n++]=Math.round(x*32767);
-              if(n===480){enqueue(seq++,frame);frame=new Int16Array(480);n=0;}
-            }
-            previous=sample;
-          }
-        }finally{audio.close();}
-      }
-    }else throw Error('Captura no disponible.');
+    port.start();postMessage({type:'ready'});
   }catch(e){finish(e.message||'Error de conexión.');}
 };

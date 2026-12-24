@@ -3,13 +3,12 @@ const button=document.getElementById('start'),status=document.getElementById('st
 const params=new URLSearchParams(location.hash.slice(1)),key=params.get('key')||'',host=params.get('host')||'';
 function validHost(h){const m=h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3}):(\d{1,5})$/);if(!m)return false;const [a,b,c,d,p]=m.slice(1).map(Number);return [a,b,c,d].every(v=>v<=255)&&p>0&&p<=65535&&(a===10||(a===172&&b>=16&&b<=31)||(a===192&&b===168));}
 const valid=validHost(host)&&/^[a-f0-9]{64}$/i.test(key);
-let probe,worker,stream,ctx,node,source,muted,processor,gen=0,active=false;
+let probe,worker,stream,ctx,node,source,muted,gen=0,active=false;
 function reset(message){
   gen++;active=false;
   if(worker){worker.terminate();worker=null;}
   if(probe){probe.close();probe=null;}
   if(node){node.disconnect();node=null;}if(source){source.disconnect();source=null;}if(muted){muted.disconnect();muted=null;}
-  processor=null;
   if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;}
   if(ctx){ctx.close().catch(()=>{});ctx=null;}
   button.disabled=false;button.textContent='Activar micrófono';button.dataset.active='false';status.textContent='Sin conectar';
@@ -39,32 +38,24 @@ async function start(){
     const input=await navigator.mediaDevices.getUserMedia({video:false,audio:{channelCount:{ideal:1},sampleRate:{ideal:48000},latency:{ideal:0.01},echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     if(id!==gen){input.getTracks().forEach(t=>t.stop());return;}stream=input;
     await authorize();if(id!==gen)return;
-    let direct=false,readable=null,channel=null;
-    // Explicit experimental capture route; the proven AudioWorklet route remains default.
-    if(new URLSearchParams(location.search).get('capture')==='track'&&typeof MediaStreamTrackProcessor==='function'){
-      try{processor=new MediaStreamTrackProcessor({track:stream.getAudioTracks()[0],maxBufferSize:4});readable=processor.readable;direct=true;}
-      catch{processor=null;}
-    }
-    if(!direct){
-      await ctx.audioWorklet.addModule('./worklet.js?v=091');if(id!==gen)return;
-      source=ctx.createMediaStreamSource(stream);node=new AudioWorkletNode(ctx,'karaoke-capture',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[1]});
-      muted=ctx.createGain();muted.gain.value=0;channel=new MessageChannel();
-      node.port.postMessage({type:'transport',port:channel.port1},[channel.port1]);
-    }else{await ctx.close();ctx=null;}
-    worker=new Worker('./transport.js?v=091');
+    await ctx.audioWorklet.addModule('./worklet.js?v=090');if(id!==gen)return;
+    source=ctx.createMediaStreamSource(stream);node=new AudioWorkletNode(ctx,'karaoke-capture',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[1]});
+    muted=ctx.createGain();muted.gain.value=0;
+    const channel=new MessageChannel();
+    node.port.postMessage({type:'transport',port:channel.port1},[channel.port1]);
+    worker=new Worker('./transport.js?v=090');
     const current=worker;
     current.onerror=()=>{if(id===gen)reset('No se pudo iniciar el transporte de audio.');};
     current.onmessage=({data})=>{
       if(id!==gen)return;
       if(data.type==='ready'){
-        if(!direct){source.connect(node);node.connect(muted);muted.connect(ctx.destination);}
-        status.textContent='En directo';button.textContent='Detener micrófono';hint.textContent='Transmitiendo a la PC. '+(direct?'Captura directa de pista. ':typeof ctx.sinkId==='object'?'Salida local silenciosa. ':'AudioWorklet. ')+'Mantené esta página abierta.';
+        source.connect(node);node.connect(muted);muted.connect(ctx.destination);
+        status.textContent='En directo';button.textContent='Detener micrófono';hint.textContent='Transmitiendo a la PC. '+(typeof ctx.sinkId==='object'?'Salida local silenciosa. ':'')+'Mantené esta página abierta.';
       }else if(data.type==='meter'){const d=data.db;level.style.width=((d+60)/60*100).toFixed(1)+'%';db.textContent=d.toFixed(0)+' dB';}
       else if(data.type==='stats')stats.textContent=data.text;
       else if(data.type==='error')reset(data.message);
     };
-    if(direct)current.postMessage({type:'connect',host,key,readable},[readable]);
-    else current.postMessage({type:'connect',host,key,port:channel.port2},[channel.port2]);
+    current.postMessage({type:'connect',host,key,port:channel.port2},[channel.port2]);
     stream.getAudioTracks().forEach(t=>t.onended=()=>{if(id===gen)reset('El micrófono dejó de estar disponible.');});
   }catch(e){if(id===gen)reset(e.name==='NotAllowedError'?'Permiso de micrófono denegado.':e.message||'No se pudo activar el micrófono.');}
 }
