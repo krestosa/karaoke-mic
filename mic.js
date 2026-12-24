@@ -6,6 +6,7 @@ const valid=validHost(host)&&/^[a-f0-9]{64}$/i.test(key);
 const fromHex=s=>Uint8Array.from(s.match(/../g),x=>parseInt(x,16));
 function nonce(challenge,seq){const n=new Uint8Array(12);n.set(challenge);new DataView(n.buffer).setUint32(8,seq);return n;}
 let cryptoKey,challenge;
+const stats=document.getElementById('stats');
 let ws,stream,ctx,node,source,muted,gen=0,active=false,lastMeter=0,lastAck=0,watch;
 function reset(message){
   gen++;active=false;clearInterval(watch);watch=undefined;
@@ -16,7 +17,7 @@ function reset(message){
   if(ctx){ctx.close().catch(()=>{});ctx=null;}
   if(ws){ws.onclose=null;ws.onerror=null;ws.close();ws=null;}
   button.disabled=false;button.textContent='Activar micrófono';button.dataset.active='false';status.textContent='Sin conectar';
-  level.style.width='0%';db.textContent='−60 dB';hint.textContent=message||'Micrófono detenido.';
+  stats.textContent='PCM 48 kHz · Sin compresión';level.style.width='0%';db.textContent='−60 dB';hint.textContent=message||'Micrófono detenido.';
 }
 function connected(socket){
   return new Promise((resolve,reject)=>{
@@ -33,7 +34,7 @@ function connected(socket){
         clearTimeout(timer);if(e.data==='ok')resolve();else reject(Error(String(e.data)));
       }catch(error){clearTimeout(timer);reject(error);}
     };
-    socket.onerror=()=>{clearTimeout(timer);reject(Error('Permití acceso a la red local. Usá Chrome actualizado y la misma Wi-Fi.'));};
+    socket.onerror=()=>{clearTimeout(timer);reject(Error('Permití acceso a la red local. Usá Brave o Chrome actualizado y la misma Wi-Fi.'));};
     socket.onclose=()=>{clearTimeout(timer);reject(Error('Conexión cerrada.'));};
   });
 }
@@ -46,30 +47,55 @@ async function start(){
   try{
     ctx=new AudioContext({sampleRate:48000,latencyHint:'interactive'});
     await ctx.resume();if(id!==gen)return;
-    const input=await navigator.mediaDevices.getUserMedia({video:false,audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    const input=await navigator.mediaDevices.getUserMedia({video:false,audio:{channelCount:{ideal:1},sampleRate:{ideal:48000},latency:{ideal:0.01},echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     if(id!==gen){input.getTracks().forEach(t=>t.stop());return;}stream=input;
-    await ctx.audioWorklet.addModule('./worklet.js');if(id!==gen)return;
+    await ctx.audioWorklet.addModule('./worklet.js?v=080');if(id!==gen)return;
     cryptoKey=await crypto.subtle.importKey('raw',fromHex(key),{name:'AES-GCM'},false,['encrypt']);if(id!==gen)return;
     const socket=new WebSocket('ws://'+host+'/audio');ws=socket;await connected(socket);if(id!==gen)return;
-    socket.onmessage=e=>{if(e.data==='ack')lastAck=performance.now();};
+    const sent=new Map();let rtt=0,localDrops=0,previousSeq=-1;
+    socket.onmessage=e=>{
+      if(typeof e.data!=='string')return;
+      if(e.data==='ack'||e.data.startsWith('ack:'))lastAck=performance.now();
+      if(e.data.startsWith('ack:')){
+        const [,seq,jitter,output,missing,received,late]=e.data.split(':').map((v,i)=>i===0?v:Number(v));
+        const t=sent.get(seq);
+        if(t!==undefined){const v=performance.now()-t;rtt=rtt?0.8*rtt+0.2*v:v;}
+        for(const n of sent.keys()){if(n<=seq)sent.delete(n);}
+        stats.textContent='RTT '+Math.round(rtt)+' ms · búfer PC '+(jitter+output)+' ms · pérdidas '+(missing+late+localDrops)+' bloques';
+      }
+    };
     socket.onclose=()=>{if(id===gen)reset('Se cerró la conexión con la PC.');};
     socket.onerror=()=>{if(id===gen)reset('Error de red.');};
     source=ctx.createMediaStreamSource(stream);node=new AudioWorkletNode(ctx,'karaoke-capture',{numberOfInputs:1,numberOfOutputs:1,outputChannelCount:[1]});muted=ctx.createGain();muted.gain.value=0;
     source.connect(node);node.connect(muted);muted.connect(ctx.destination);
     stream.getAudioTracks().forEach(t=>t.onended=()=>{if(id===gen)reset('El micrófono dejó de estar disponible.');});
     lastAck=performance.now();lastMeter=0;watch=setInterval(()=>{if(id===gen&&performance.now()-lastAck>5000)reset('La PC dejó de responder.');},1000);
-    let encrypting=false;
-    node.port.onmessage=async e=>{
-      if(id!==gen||ws.readyState!==WebSocket.OPEN)return;
-      const {seq,pcm}=e.data;
-      if(!encrypting&&ws.bufferedAmount<3840&&seq<0xffffffff){
-        encrypting=true;
-        try{const plain=new ArrayBuffer(960),v=new DataView(plain);for(let i=0;i<480;i++)v.setInt16(i*2,pcm[i],true);
-          const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce(challenge,seq)},cryptoKey,plain);
-          if(id===gen&&socket.readyState===WebSocket.OPEN){const buf=new Uint8Array(4+encrypted.byteLength);new DataView(buf.buffer).setUint32(0,seq);buf.set(new Uint8Array(encrypted),4);socket.send(buf);}
-        }catch(error){if(id===gen)reset('Error de cifrado o conexión.');}finally{encrypting=false;}
-      }
-      const now=performance.now();if(now-lastMeter>50){let energy=0;for(const v of pcm)energy+=(v/32768)**2;const d=Math.max(-60,20*Math.log10(Math.max(1e-6,Math.sqrt(energy/pcm.length))));level.style.width=((d+60)/60*100).toFixed(1)+'%';db.textContent=d.toFixed(0)+' dB';lastMeter=now;}
+    const captureNode=node;
+    const captureCtx=ctx;
+    const captureKey=cryptoKey;
+    const captureChallenge=challenge;
+    let chain=Promise.resolve(),lastUi=0;
+    captureNode.port.onmessage=e=>{
+      const {seq,pcm,captured}=e.data;
+      const queued=performance.now();
+      if(previousSeq>=0&&seq>previousSeq+1)localDrops+=seq-previousSeq-1;
+      previousSeq=seq;
+      // Serial encryption preserves sequence order. Credits bound outstanding frames.
+      chain=chain.then(async()=>{
+        if(id!==gen||socket.readyState!==WebSocket.OPEN)return;
+        const age=Math.max(0,(captureCtx.currentTime-captured)*1000);
+        if(age>45||performance.now()-queued>30||socket.bufferedAmount>1960||seq>=0xffffffff){localDrops++;return;}
+        const bytes=new ArrayBuffer(960),v=new DataView(bytes);
+        for(let i=0;i<480;i++)v.setInt16(i*2,pcm[i],true);
+        const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv:nonce(captureChallenge,seq)},captureKey,bytes);
+        if(id!==gen||socket.readyState!==WebSocket.OPEN)return;
+        if((captureCtx.currentTime-captured)*1000>55||socket.bufferedAmount>1960){localDrops++;return;}
+        const buf=new Uint8Array(4+encrypted.byteLength);new DataView(buf.buffer).setUint32(0,seq);buf.set(new Uint8Array(encrypted),4);
+        sent.set(seq,performance.now());while(sent.size>100)sent.delete(sent.keys().next().value);
+        socket.send(buf);
+        const now=performance.now();
+        if(now-lastUi>=100){let energy=0;for(const v of pcm)energy+=(v/32768)**2;const d=Math.max(-60,20*Math.log10(Math.max(1e-6,Math.sqrt(energy/pcm.length))));level.style.width=((d+60)/60*100).toFixed(1)+'%';db.textContent=d.toFixed(0)+' dB';lastUi=now;}
+      }).catch(()=>{if(id===gen)reset('Error de cifrado o conexión.');}).finally(()=>captureNode.port.postMessage('credit'));
     };
     status.textContent='En directo';button.textContent='Detener micrófono';hint.textContent='Transmitiendo a la PC. Mantené esta página abierta.';
   }catch(e){if(id===gen)reset(e.name==='NotAllowedError'?'Permiso de micrófono denegado.':e.message||'No se pudo activar el micrófono.');}
